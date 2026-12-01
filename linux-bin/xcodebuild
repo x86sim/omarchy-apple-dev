@@ -1172,6 +1172,8 @@ def plan_xctestrun(a, plan):
     with plan_for_sweetpad(b):
         ok, data = build_with_retries(["test", "build"], b)
     x = data.get("xctestrunPath") if ok else None
+    if ok and not x and sdk_of(b) in OTHER_SIMULATORS:   # (sweetpad's generator is iOS-only: as for the run's own plan)
+        x = write_xctestrun(b, plan=plan)
     if x:
         order_xctestrun(b, x)
         plan_extras(b, x)
@@ -1267,7 +1269,53 @@ OTHER_SIMULATORS = {"appletvsimulator": "AppleTVSimulator", "watchsimulator": "W
 SIM_PLATFORM_DIR = dict(OTHER_SIMULATORS, iphonesimulator="iPhoneSimulator")
 
 
-def write_xctestrun(a):
+def plan_json(a, plan):
+    """<plan>.xctestplan of the project's directories, parsed (None: no such file)"""
+    for root in project_dirs(a):
+        hits = glob.glob(os.path.join(root, "**", plan + ".xctestplan"), recursive=True)
+        if hits:
+            try:
+                with open(hits[0]) as f:
+                    d = json.load(f)
+                return d if isinstance(d, dict) else None
+            except (OSError, ValueError):
+                return None
+    return None
+
+
+def plan_target_keys(opts, entry):
+    """the keys a test plan's options (its defaults with a configuration's own over them) and its target entry give
+    a test target of its .xctestrun, as Swift Build writes them on iOS: the environment, the arguments (the
+    language's and region's after the plan's), the language, the region, the time allowance, timeouts, the selected
+    and skipped tests"""
+    out = {}
+    env = {e["key"]: e.get("value", "") for e in opts.get("environmentVariableEntries") or []
+           if isinstance(e, dict) and e.get("key") and e.get("enabled", True)}
+    if env:
+        out["EnvironmentVariables"] = env
+    args = [e["argument"] for e in opts.get("commandLineArgumentEntries") or []
+            if isinstance(e, dict) and e.get("argument") and e.get("enabled", True)]
+    lang, region = opts.get("language") or "", opts.get("region") or ""
+    if lang:
+        args += ["-AppleLanguages", "(%s)" % lang, "-AppleTextDirection", "NO"]
+        if region:
+            args += ["-AppleLocale", "%s_%s" % (lang, region)]
+    if args:
+        out["CommandLineArguments"] = args
+    if lang or region:
+        out["TestLanguage"], out["TestRegion"] = lang, region
+    if opts.get("defaultTestExecutionTimeAllowance"):
+        out["DefaultTestExecutionTimeAllowance"] = int(opts["defaultTestExecutionTimeAllowance"])
+    if "testTimeoutsEnabled" in opts:
+        out["TestTimeoutsEnabled"] = bool(opts["testTimeoutsEnabled"])
+    if entry.get("selectedTests"):
+        out["OnlyTestIdentifiers"] = list(entry["selectedTests"])
+    if entry.get("skippedTests"):
+        out["SkipTestIdentifiers"] = list(entry["skippedTests"])
+    return out
+
+
+def write_xctestrun(a, plan=None):
     """The .xctestrun Xcode's build-for-testing writes, for a tvOS / watchOS / visionOS simulator build (sweetpad's
     generator is iOS-only), in the shape sweetpad writes for iOS. The test targets are the .xctest bundles the build
     made: next to the apps (logic tests: Xcode's xctest tool hosts them), in an app's PlugIns (hosted unit tests) or
@@ -1329,6 +1377,18 @@ def write_xctestrun(a):
                           "TestingEnvironmentVariables": dict(env, XCInjectBundleInto="unused", DYLD_INSERT_LIBRARIES=
                                                               "__TESTHOST__/Frameworks/libXCTestBundleInject.dylib:/usr/lib/libRPAC.dylib")})
             targets.append(t)
+    configs = [(cfg, {})]   # (name, plan options)
+    entries = {}            # target name -> its entry in the plan
+    if plan:   # a test plan's run: its own test targets in its order, one configuration per plan configuration with its
+        # options (Xcode's .xctestrun of that plan; one unnamed configuration is Xcode's "Test Scheme Action")
+        pj = plan_json(a, plan)
+        if pj is not None:
+            entries = {(x.get("target") or {}).get("name"): x for x in pj.get("testTargets") or [] if isinstance(x, dict)}
+            want = list(entries)
+            targets = sorted((t for t in targets if t["BlueprintName"] in entries), key=lambda t: want.index(t["BlueprintName"]))
+            base = pj.get("defaultOptions") or {}
+            configs = [(c["name"], dict(base, **(c.get("options") or {}))) for c in pj.get("configurations") or []
+                       if isinstance(c, dict) and c.get("name")] or [("Test Scheme Action", base)]
     if not targets:
         return None
     for t in targets:
@@ -1337,10 +1397,12 @@ def write_xctestrun(a):
     kind, path = container(a)
     cname = os.path.splitext(os.path.basename((path or "").rstrip("/")))[0]
     run = {"ContainerInfo": {"ContainerName": cname, "SchemeName": a.opts.get("-scheme", "")},
-           "TestConfigurations": [{"IsEnabled": True, "Name": cfg, "TestTargets": targets}],
+           "TestConfigurations": [{"IsEnabled": True, "Name": n, "TestTargets": [
+               dict(__import__("copy").deepcopy(t), **plan_target_keys(opts, entries.get(t["BlueprintName"]) or {}))
+               for t in targets]} for n, opts in configs],
            "__xctestrun_metadata__": {"FormatVersion": 2, "SweetPadProductsRoot": root,
                                       "SweetPadSourceRoot": os.path.dirname(os.path.abspath(path or "."))}}
-    out = os.path.join(root, f"{a.opts.get('-scheme') or cname}-{cfg}{eff}.xctestrun")
+    out = os.path.join(root, f"{a.opts.get('-scheme') or cname}{'-' + plan if plan else ''}-{cfg}{eff}.xctestrun")
     with open(out, "wb") as f:
         plistlib.dump(run, f)
     return out
@@ -1441,7 +1503,7 @@ def test(a, run=True, build=True, chain=False):
             return 65
         xctestrun = data.get("xctestrunPath") or xctestrun
         if not xctestrun and sdk_of(a) in OTHER_SIMULATORS:
-            xctestrun = write_xctestrun(a)
+            xctestrun = write_xctestrun(a, plan=a.opts.get("-testPlan") or next((n for n, d in scheme_plans(a) if d), None))
             if xctestrun:
                 data.pop("xctestrunNote", None)
         xctestrun = xctestrun or newest_xctestrun(a)
