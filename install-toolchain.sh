@@ -351,11 +351,16 @@ survive_status() {
   else
     echo "pairing: no records yet (plug the iPhone once; nothing is lost here by a swap)"
   fi
-  # xtool keeps its sign-in in ~/.config/xtool/data (XTLAuthToken); older builds used ~/.local/share/xtool
-  if [ -e "${XDG_CONFIG_HOME:-$HOME/.config}/xtool/data/XTLAuthToken" ] || [ -n "$(ls -A "$HOME/.local/share/xtool" 2>/dev/null)" ]; then
-    echo "auth: present (xtool auth status)"
+  # xtool reads its sign-in only from ~/.config/xtool/data/XTLAuthToken (XDG_CONFIG_HOME is not consulted).
+  # Older builds kept it in ~/.local/share/xtool, which the current xtool never reads: reported as leftover.
+  local token="$HOME/.config/xtool/data/XTLAuthToken"
+  if [ -e "$token" ]; then
+    echo "auth: token file at $token"
   else
     echo "auth: missing — run: $HOME/.local/bin/xtool auth"
+  fi
+  if [ -n "$(ls -A "$HOME/.local/share/xtool" 2>/dev/null)" ]; then
+    echo "auth: $HOME/.local/share/xtool is an older xtool's sign-in, not read by this one"
   fi
 }
 
@@ -378,11 +383,14 @@ CURSES_COMPAT_DIR="${CURSES_COMPAT_DIR:-$HOME/.local/lib/curses-narrow-compat}"
 # appimage-run FHS has /usr/lib64/libncurses.so.6, but its ld.so.cache does not
 # list it and Nix's glibc has no default search directories, so the toolchain
 # failed exactly as on Arch while "no wide twin" was found.
-CURSES_LIB_DIRS="${CURSES_LIB_DIRS:-/usr/lib /usr/lib64 /usr/lib/x86_64-linux-gnu /lib64 /lib /lib/x86_64-linux-gnu}"
+# CURSES_LIB_DIRS: colon-separated, like PATH (a directory may contain spaces)
+CURSES_LIB_DIRS="${CURSES_LIB_DIRS:-/usr/lib:/usr/lib64:/usr/lib/x86_64-linux-gnu:/lib64:/lib:/lib/x86_64-linux-gnu}"
 
 curses_find() {   # first directory of CURSES_LIB_DIRS holding $1
-  for d in $CURSES_LIB_DIRS; do
-    if [ -e "$d/$1" ]; then echo "$d/$1"; return 0; fi
+  local d dirs
+  IFS=: read -r -a dirs <<< "$CURSES_LIB_DIRS"
+  for d in "${dirs[@]}"; do
+    if [ -n "$d" ] && [ -e "$d/$1" ]; then echo "$d/$1"; return 0; fi
   done
   return 1
 }
@@ -396,7 +404,7 @@ curses_compat() {
     narrow="lib${stem}.so.6"
     if have=$(curses_find "$narrow"); then
       # the host ships the narrow name: nothing to do when the loader finds it
-      if printf '%s\n' "$cache" | grep -q "^[[:space:]]*$narrow "; then continue; fi
+      if printf '%s\n' "$cache" | awk -v n="$narrow" '$1 == n { found = 1 } END { exit !found }'; then continue; fi
       target=$have
     elif target=$(curses_find "lib${stem}w.so.6"); then
       :
