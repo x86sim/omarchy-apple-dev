@@ -109,16 +109,16 @@ fetch_commit() { # repo sha dir
 # crashing the compiler since #389, xtool-org/xtool#431) plus the fork's own packaging/build-server
 # fixes, carried in the fork only (upstream #290-#293 and #295 are still open, #302 was closed
 # unmerged). Fork tag omarchy-main-pin, head of joshuaswarren/xtool#4 (7cc56c3).
-# On top of that, x86sim/xtool branch omarchy-platforms adds tvOS, watchOS and visionOS:
-# the AppleTVOS/WatchOS/XROS platforms and triples in the SDK, per-platform packaging
-# and Info.plist keys matching Xcode 27, universal arm64_32+arm64 watchOS binaries, and
-# tvOS development profiles.
+# tvOS, watchOS and visionOS need the commits of x86sim/xtool branch omarchy-platforms on top
+# of this pin (b0ab538: platforms and triples in the SDK, per-platform packaging and Info.plist
+# keys as Xcode 27, universal arm64_32+arm64 watchOS binaries, tvOS development profiles, and
+# darwin-tools 1.1.0-x86sim.2 for arm64_32 chained fixups); without them the SDK has iOS only.
 # Built from source with its Swift runtime libraries next to it ($ORIGIN only).
-XTOOL_REPO=https://github.com/x86sim/xtool
-XTOOL_SHA=b0ab5384f5d33f0ac2c53cf230fc1b2f9fe14e0c
+XTOOL_REPO=https://github.com/joshuaswarren/xtool
+XTOOL_SHA=7cc56c391a67652e86d164eddbbd62065a26599f
 # The SDK stamp that pin writes (SDKBuilder.currentSDKVersion: epoch, darwin-tools and OpenAppleMacros
 # versions). Change it together with XTOOL_SHA; tests/sdk-state/check.sh compares it with the pinned source.
-XTOOL_SDK_VERSION="epoch=6,darwinTools=1.1.0-x86sim.2,oam=1.4.1"
+XTOOL_SDK_VERSION="epoch=4,darwinTools=1.1.0,oam=1.4.1"
 install_xtool() {
   local src="$HOME/.cache/omarchy-apple-dev/xtool-$XTOOL_SHA"
   local dest="$HOME/.local/lib/omarchy-apple-dev/xtool-$XTOOL_SHA"
@@ -151,6 +151,10 @@ install_oam() {
   local src="$HOME/.cache/omarchy-apple-dev/oam-$OAM_SHA"
   local plugins="$DARWIN_SDK_BUNDLE/Developer/Platforms/iPhoneOS.platform/Developer/usr/lib/swift/host/plugins"
   fetch_commit "$OAM_REPO" "$OAM_SHA" "$src"
+  # @State on a backticked property (`where`): its storage is _where / $where, as Apple's macro makes it
+  local p
+  p="$(cd "$(dirname "$0")" && pwd)/patches/OpenAppleMacros-backticked-state.patch"
+  git -C "$src" apply --reverse --check "$p" 2>/dev/null || git -C "$src" apply "$p"
   echo "Building OpenAppleMacrosServer $OAM_SHA (first run: about 5 minutes)"
   (cd "$src" && swift build -c release --build-system native --static-swift-stdlib \
     --product OpenAppleMacrosServer >/dev/null)
@@ -243,13 +247,15 @@ for platform_name in PLATFORMS:
             dp.setdefault("GENERATE_TEXT_BASED_STUBS", "NO")
             json.dump(d, open(p, "w"))
         p = os.path.join(sdks, sdk, "SDKSettings.plist")
-        d = plistlib.load(open(p, "rb")) if os.path.isfile(p) else {"DefaultProperties": {}}
+        raw = open(p, "rb").read() if os.path.isfile(p) else b""
+        d = plistlib.loads(raw) if raw else {"DefaultProperties": {}}
         dp = d.setdefault("DefaultProperties", {})
-        if dp.get("GENERATE_INTERMEDIATE_TEXT_BASED_STUBS") == "NO":
+        if dp.get("GENERATE_INTERMEDIATE_TEXT_BASED_STUBS") == "NO" and raw.startswith(b"bplist00"):
             continue
         dp["GENERATE_INTERMEDIATE_TEXT_BASED_STUBS"] = "NO"
         dp["GENERATE_TEXT_BASED_STUBS"] = "NO"
-        plistlib.dump(d, open(p + ".tmp", "wb"))
+        # binary, as Xcode ships it: sweetpad's settings catalog (xcodebuild -showBuildSettings) reads only that
+        plistlib.dump(d, open(p + ".tmp", "wb"), fmt=plistlib.FMT_BINARY)
         os.replace(p + ".tmp", p)
 # The CopyStrings task cannot re-encode strings outside Darwin:
 # FileTextEncoding.stringEncoding is `#if canImport(Darwin)`. Only the binary
@@ -343,10 +349,16 @@ survive_status() {
   else
     echo "pairing: no records yet (plug the iPhone once; nothing is lost here by a swap)"
   fi
-  if [ -n "$(ls -A "$HOME/.local/share/xtool" 2>/dev/null)" ]; then
-    echo "auth: present at $HOME/.local/share/xtool"
+  # xtool reads its sign-in only from ~/.config/xtool/data/XTLAuthToken (XDG_CONFIG_HOME is not consulted).
+  # Older builds kept it in ~/.local/share/xtool, which the current xtool never reads: reported as leftover.
+  local token="$HOME/.config/xtool/data/XTLAuthToken"
+  if [ -e "$token" ]; then
+    echo "auth: token file at $token"
   else
     echo "auth: missing — run: $HOME/.local/bin/xtool auth"
+  fi
+  if [ -n "$(ls -A "$HOME/.local/share/xtool" 2>/dev/null)" ]; then
+    echo "auth: $HOME/.local/share/xtool is an older xtool's sign-in, not read by this one"
   fi
 }
 
@@ -364,17 +376,41 @@ survive_status() {
 # the narrow ABI for every other binary on the system.
 CURSES_COMPAT_DIR="${CURSES_COMPAT_DIR:-$HOME/.local/lib/curses-narrow-compat}"
 
+# Library directories searched for the curses libraries (x86Sim #35). A
+# narrow soname the dynamic loader cannot find is aliased too: NixOS's
+# appimage-run FHS has /usr/lib64/libncurses.so.6, but its ld.so.cache does not
+# list it and Nix's glibc has no default search directories, so the toolchain
+# failed exactly as on Arch while "no wide twin" was found.
+# CURSES_LIB_DIRS: colon-separated, like PATH (a directory may contain spaces)
+CURSES_LIB_DIRS="${CURSES_LIB_DIRS:-/usr/lib:/usr/lib64:/usr/lib/x86_64-linux-gnu:/lib64:/lib:/lib/x86_64-linux-gnu}"
+
+curses_find() {   # first directory of CURSES_LIB_DIRS holding $1
+  local d dirs
+  IFS=: read -r -a dirs <<< "$CURSES_LIB_DIRS"
+  for d in "${dirs[@]}"; do
+    if [ -n "$d" ] && [ -e "$d/$1" ]; then echo "$d/$1"; return 0; fi
+  done
+  return 1
+}
+
 curses_compat() {
   mkdir -p "$CURSES_COMPAT_DIR"
   echo "== curses compat aliases in $CURSES_COMPAT_DIR =="
   linked=0
+  cache=$(ldconfig -p 2>/dev/null || true)
   for stem in ncurses form panel menu tinfo; do
     narrow="lib${stem}.so.6"
-    wide="/usr/lib/lib${stem}w.so.6"
-    [ -e "/usr/lib/$narrow" ] && continue   # host ships the narrow name already
-    [ -e "$wide" ] || continue              # no wide twin to alias
-    ln -sfn "$wide" "$CURSES_COMPAT_DIR/$narrow"
-    echo "  $narrow -> $wide"
+    if have=$(curses_find "$narrow"); then
+      # the host ships the narrow name: nothing to do when the loader finds it
+      if printf '%s\n' "$cache" | awk -v n="$narrow" '$1 == n { found = 1 } END { exit !found }'; then continue; fi
+      target=$have
+    elif target=$(curses_find "lib${stem}w.so.6"); then
+      :
+    else
+      continue                              # no wide twin to alias
+    fi
+    ln -sfn "$target" "$CURSES_COMPAT_DIR/$narrow"
+    echo "  $narrow -> $target"
     linked=$((linked + 1))
   done
   if [ "$linked" -eq 0 ]; then echo "  nothing to alias (host already complete)"; fi
@@ -507,6 +543,13 @@ fi
 
 if [ "${1:-}" = "--curses-compat" ]; then
   curses_compat "${2:-}"
+  exit 0
+fi
+
+# --cocoapods: only CocoaPods (React Native, Expo and Flutter plugins with a Podfile): a pinned portable Ruby and
+# CocoaPods in ~/.local/share/omarchy-apple-dev/cocoapods, `pod` in ~/.local/bin (cocoapods/README.md)
+if [ "${1:-}" = "--cocoapods" ]; then
+  bash "$(dirname "$0")/cocoapods/install.sh"
   exit 0
 fi
 
@@ -752,6 +795,18 @@ fi
 swift sdk list   # must print: darwin
 install_darwin_tools
 install_oam
+
+echo "== 6b. CocoaPods (React Native, Expo, Flutter plugins with a Podfile) =="
+# User-local and pinned; OMARCHY_APPLE_COCOAPODS=0 skips it, --cocoapods installs it alone later
+if [ "${OMARCHY_APPLE_COCOAPODS:-1}" != 0 ]; then
+  bash "$(dirname "$0")/cocoapods/install.sh" || echo "WARNING: CocoaPods did not install; retry with $0 --cocoapods"
+fi
+
+# Rust for iOS (rust/README.md): only when a rustup toolchain is installed; a failure leaves the rest usable
+if command -v rustup >/dev/null; then
+  echo "== 6c. Rust iOS targets (rust/setup.sh) =="
+  "$(dirname "$0")/rust/setup.sh" || echo "Rust iOS setup failed; re-run rust/setup.sh after fixing it." >&2
+fi
 
 # If an app that failed against an earlier or broken SDK still fails now, the
 # stale module cache is the cause: delete that project's .build directory (or
