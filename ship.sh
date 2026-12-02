@@ -88,6 +88,7 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 echo "== 1. Release build =="
 if [ "$simulator" = 1 ]; then
+  # TRIPLE picks another simulator (arm64-apple-tvos-simulator, ...); the iOS Simulator by default
   xtool dev build --configuration "${CONFIGURATION:-release}" --triple "${TRIPLE:-arm64-apple-ios-simulator}"
 else
   xtool dev build --configuration "${CONFIGURATION:-release}" ${TRIPLE:+--triple "$TRIPLE"}

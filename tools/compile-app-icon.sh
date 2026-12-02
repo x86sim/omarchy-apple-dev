@@ -39,6 +39,7 @@ print({"AppleTVOS": "appletvos tv", "AppleTVSimulator": "appletvsimulator tv",
        "WatchOS": "watchos watch", "WatchSimulator": "watchsimulator watch",
        "XROS": "xros vision", "XRSimulator": "xrsimulator vision",
        "iPhoneSimulator": "iphonesimulator -"}.get(p, "iphoneos -"))' "$app/Info.plist")
+# PLATFORM, when set, wins over the app's own platform.
 platform=${PLATFORM:-$platform}
 device_args=()
 [ "$device" = - ] || device_args=(--target-device "$device")
